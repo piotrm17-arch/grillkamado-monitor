@@ -1,0 +1,81 @@
+name: Monitoring grillkamado.ro
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"     # co 5 minut (GitHub moze opozniac o kilka-kilkanascie minut)
+    - cron: "17 8 * * 1"      # w poniedzialki: podtrzymanie aktywnosci repozytorium
+  workflow_dispatch:           # reczne uruchomienie = test (zawsze wysyla powiadomienie)
+
+permissions:
+  contents: write
+
+jobs:
+  sprawdz:
+    if: github.event.schedule != '17 8 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Sprawdz WHOIS RoTLD
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TEST: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, socket, urllib.request
+
+          DOMENA = "grillkamado.ro"
+          topic = os.environ["NTFY_TOPIC"]
+          test = os.environ.get("TEST") == "true"
+
+          def wyslij(tytul, tresc, priorytet="default"):
+              req = urllib.request.Request(
+                  f"https://ntfy.sh/{topic}", data=tresc.encode("utf-8"), method="POST",
+                  headers={"Title": tytul, "Priority": priorytet})
+              urllib.request.urlopen(req, timeout=15)
+
+          try:
+              s = socket.create_connection(("whois.rotld.ro", 43), timeout=15)
+              s.sendall((DOMENA + "\r\n").encode())
+              odp = b""
+              while True:
+                  d = s.recv(4096)
+                  if not d:
+                      break
+                  odp += d
+              s.close()
+              odp = odp.decode("utf-8", "replace")
+          except Exception as e:
+              print("Blad polaczenia:", e)
+              if test:
+                  wyslij("Monitoring grillkamado.ro: BLAD", f"Nie udalo sie polaczyc z WHOIS: {e}", "high")
+              raise SystemExit(0)
+
+          print(odp)
+          if "no entries found" in odp.lower():
+              status = "WOLNA"
+          else:
+              m = re.search(r"Domain Status:\s*(.+)", odp, re.I)
+              status = m.group(1).strip() if m else "NIEZNANY"
+          print("STATUS:", status)
+
+          if status == "WOLNA":
+              wyslij("grillkamado.ro jest WOLNA!",
+                     "Zarejestruj od razu w Hostingerze na Plonmar Sp. z o.o.", "urgent")
+          elif "pendingdelete" not in status.lower().replace(" ", ""):
+              wyslij("grillkamado.ro: zmiana statusu",
+                     f"Aktualny status: {status} (wczesniej PendingDelete)", "high")
+          elif test:
+              wyslij("Monitoring grillkamado.ro dziala", f"Aktualny status: {status}")
+          EOF
+
+  podtrzymanie:
+    if: github.event.schedule == '17 8 * * 1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pusty commit (GitHub wylacza harmonogram po 60 dniach bez aktywnosci)
+        run: |
+          git config user.name "monitor-bot"
+          git config user.email "monitor-bot@users.noreply.github.com"
+          git commit --allow-empty -m "podtrzymanie $(date -u +%F)"
+          git push
